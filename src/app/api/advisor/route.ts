@@ -7,6 +7,17 @@ const MAX_CONTEXT_CHARS = 9000;
 
 type ChatMessage = { role: "user" | "assistant"; content: string };
 
+/** Build readable conversation memory */
+function buildMemorySummary(history: ChatMessage[]): string {
+  if (!history || history.length === 0) return "No previous conversation.";
+  return history
+    .map((msg) => {
+      const speaker = msg.role === "user" ? "Student" : "Patriot";
+      return `${speaker}: ${msg.content.trim()}`;
+    })
+    .join("\n");
+}
+
 export async function POST(req: NextRequest) {
   if (!GROQ_API_KEY) {
     return NextResponse.json(
@@ -27,54 +38,50 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 1️⃣ Search live GMU pages relevant to the question
+    const memorySummary = buildMemorySummary(history);
+
+    // 🔍 SCRAPE LIVE GMU PAGES
     const gmuResults = await searchGmu(message, 4);
 
-    let context = "No GMU pages were found for this question.";
+    let context = "No GMU pages found.";
     const sources: { label: string; title: string; url: string }[] = [];
 
     if (gmuResults.length > 0) {
       const parts: string[] = [];
       for (let i = 0; i < gmuResults.length; i++) {
         const r = gmuResults[i];
-        // keep a short label for UI
         sources.push({
           label: `GMU Source ${i + 1}`,
           title: r.title || "GMU page",
           url: r.url,
         });
-
         const text = (r.content || "").replace(/\s+/g, " ").trim();
         parts.push(
-          `Source ${i + 1}: ${r.title}\nURL: ${r.url}\nText:\n${text}\n`
+          `Source ${i + 1}: ${r.title}\nURL: ${r.url}\nText:\n${text}`
         );
       }
-
       context = parts.join("\n\n---\n\n");
-
-      // hard truncate context so Groq doesn't overflow
       if (context.length > MAX_CONTEXT_CHARS) {
         context = context.slice(0, MAX_CONTEXT_CHARS);
       }
     }
 
+    // 🎯 SYSTEM PROMPT
     const systemPrompt = `
-You are an assistant for George Mason University students.
+You are "Patriot", the GMU virtual assistant.
 
-You are given:
-- Live web-search snippets from official GMU websites (cs.gmu.edu, gmu.edu, registrar.gmu.edu, etc.).
-- A student's question.
+Conversation memory:
+${memorySummary}
 
 Rules:
-- Base your answer primarily on the provided GMU snippets.
-- If the snippets are incomplete or don't clearly answer, say so and recommend that the student check
-  the linked GMU page or contact the relevant office.
-- Do NOT invent specific emails, phone numbers, or policies that are not obviously stated in the text.
-- Be clear, concise, and student-friendly.
+- Use ONLY the GMU snippets provided.
+- Do NOT guess professor names, emails, or policies.
+- If info is missing, clearly say so.
+- Keep responses friendly, accurate, and student-focused.
 `.trim();
 
     const userPrompt = `
-Here are web results from GMU sites (may be truncated):
+GMU Web Results (may be shortened):
 
 ${context}
 
@@ -82,20 +89,16 @@ Student question:
 ${message}
 
 Task:
-Use the GMU snippets above to answer the student's question as accurately as you can.
-Quote or paraphrase the policies, requirements, or instructions when relevant.
-If you are not fully sure based on the text, say that clearly and suggest checking the source pages.
+Answer ONLY using this information + memory.
+If unsure, recommend checking the linked GMU pages or contacting advising.
 `.trim();
-
-    const limitedHistory = history.slice(-4);
 
     const messagesForGroq = [
       { role: "system", content: systemPrompt },
-      ...limitedHistory.map((m) => ({ role: m.role, content: m.content })),
       { role: "user", content: userPrompt },
     ];
 
-    // 2️⃣ Call Groq to reason over that live GMU context
+    // 🚀 **GROQ — FINAL WORKING MODEL**
     const groqRes = await fetch(
       "https://api.groq.com/openai/v1/chat/completions",
       {
@@ -105,31 +108,30 @@ If you are not fully sure based on the text, say that clearly and suggest checki
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model: "llama-3.1-8b-instant",
+          model: "llama-3.3-70b-versatile", // ← VALID WORKING MODEL
           messages: messagesForGroq,
           temperature: 0.2,
         }),
       }
     );
 
+    const raw = await groqRes.text();
+
     if (!groqRes.ok) {
-      const errorText = await groqRes.text();
-      console.error("Groq API error:", groqRes.status, errorText);
+      console.error("Groq API error:", groqRes.status, raw);
       return NextResponse.json(
-        { error: `Groq API error ${groqRes.status}: ${errorText}` },
+        { error: `Groq API error ${groqRes.status}: ${raw}` },
         { status: 500 }
       );
     }
 
-    const data = await groqRes.json();
-    const answer: string =
-      data.choices?.[0]?.message?.content ||
-      "Sorry, I couldn't generate a response.";
+    const data = JSON.parse(raw);
 
-    return NextResponse.json({
-      answer,
-      sources,
-    });
+    const answer =
+      data?.choices?.[0]?.message?.content ||
+      "Sorry, I couldn’t generate an answer.";
+
+    return NextResponse.json({ answer, sources });
   } catch (err) {
     console.error("Server error:", err);
     return NextResponse.json(
